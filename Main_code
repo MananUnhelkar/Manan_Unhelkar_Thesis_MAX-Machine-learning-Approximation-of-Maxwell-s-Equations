@@ -1,0 +1,637 @@
+"""
+================================================================================
+MAX — Machine-learning Approximation of Maxwell's Equations
+Replication of Zhang et al., IEEE JMMCT Vol. 6, pp. 35-40, 2021
+
+Manan Unhelkar — MEngSc Electronic & Computer Engineering, UCD
+Supervisor: Professor John Healy
+
+The script is organised into the seven parts I use to explain the method:
+   1 — Physical setup diagram (1D cavity)
+   2 — Initial & boundary condition values (math vs code comparison)
+   3 — Loss function definition (L0 + Lb + Lm)
+   4 — Verify analytical solution satisfies Maxwell's equations (f=0, g=0)
+   5 — Train PINN to approximate Maxwell's equations
+   6 — Loss percentage + how loss is minimised
+   7 — Output images saved separately
+
+PACKAGES:
+    pip install torch numpy scipy matplotlib
+================================================================================
+"""
+
+import torch
+import torch.nn as nn
+import numpy as np
+from scipy.stats import qmc
+import matplotlib
+matplotlib.use('Agg')       # change to 'MacOSX' to show windows on screen
+import matplotlib.pyplot as plt
+
+# titles, axis labels, tick labels, legends and annotations.
+plt.rcParams.update({
+    'font.size':        13,   # base size for tick labels and annotations
+    'axes.titlesize':   15,   # figure/axes titles
+    'axes.labelsize':   14,   # x/y axis labels
+    'xtick.labelsize':  12,
+    'ytick.labelsize':  12,
+    'legend.fontsize':  12,
+    'figure.titlesize': 15,
+})
+import matplotlib.patches as mpatches
+from matplotlib.lines import Line2D
+import time, os
+
+# fixed seed so every run gives exactly the same numbers
+SEED = 7
+torch.manual_seed(SEED)
+np.random.seed(SEED)
+device = torch.device('cpu')
+
+OUTDIR = 'pinn_outputs'
+os.makedirs(OUTDIR, exist_ok=True)
+
+# PARAMETERS
+# Normalised units, as in the paper's convention (eps_r = mu_r = 1). Because
+# Vp = 1 the cavity period works out at T = 4 (dimensionless). The paper
+# quotes SI units, where the same cavity has a period of order 1e-8 s — the
+# two differ only by a rescaling of the time axis.
+EPS   = 1.0        # permittivity
+MU    = 1.0        # permeability
+VP    = 1.0        # wave speed = 1/sqrt(eps*mu)
+L     = 4.0        # cavity length (m)
+N     = 1          # mode number
+OMEGA = N * np.pi / L    # resonant angular frequency
+
+X_MIN, X_MAX = 0.0, L
+T_MIN, T_MAX = 0.0, 4.0
+
+# the paper's own sample counts (Sec. III-A)
+N0 = 40            # initial condition points at t=0        -> L0
+NB = 40            # boundary points at x=0 and x=l          -> Lb
+NM = 2000          # interior collocation points (LHS)       -> Lm
+
+BLUE='#185FA5'; TEAL='#0F6E56'; RED='#A32D2D'; AMBER='#BA7517'; GRAY='#555555'
+
+# ANALYTICAL SOLUTION  (Eq. 8, Zhang et al.)
+# Note: the paper prints Eq. (8) as sin(n*pi*x), which would not vanish at
+# x = l and so would break the PEC condition. The intended expression is
+# clearly sin(n*pi*x/l), which is what I use.
+def Ey_exact(x, t):
+    """Ey(x,t) = sin(n*pi*x/l) * cos(omega*t)"""
+    return np.sin(N * np.pi * x / L) * np.cos(OMEGA * t)
+
+def Hz_exact(x, t):
+    """Hz(x,t) = -cos(n*pi*x/l) * sin(omega*t)  (mu=Vp=1)"""
+    return -np.cos(N * np.pi * x / L) * np.sin(OMEGA * t)
+
+# PART 4 — VERIFY ANALYTICAL SOLUTION SATISFIES MAXWELL'S EQUATIONS
+def verify_maxwell():
+    print("\n" + "=" * 70)
+    print("PART 4 — VERIFY: does the analytical solution satisfy Maxwell?")
+    print("  f = (1/mu)*dEy/dx + dHz/dt   should be 0  (Faraday)")
+    print("  g = -(1/eps)*dHz/dx - dEy/dt should be 0  (Ampere)")
+    print("=" * 70)
+    print(f"  {'(x,t)':<14}{'Ey':<11}{'Hz':<11}"
+          f"{'f residual':<16}{'g residual':<16}{'Verified?'}")
+    print("  " + "-" * 78)
+
+    pts = [(0.5,0.3),(1.0,0.5),(1.5,0.3),(2.0,1.0),
+           (2.5,0.7),(3.0,0.2),(3.5,1.5),(1.0,1.0)]
+    all_ok = True
+    for xv, tv in pts:
+        x = torch.tensor([xv], dtype=torch.float32, requires_grad=True)
+        t = torch.tensor([tv], dtype=torch.float32, requires_grad=True)
+        Ey = torch.sin(torch.tensor(N*np.pi/L)*x) * torch.cos(torch.tensor(OMEGA)*t)
+        Hz = -torch.cos(torch.tensor(N*np.pi/L)*x) * torch.sin(torch.tensor(OMEGA)*t)
+        dEy_dx = torch.autograd.grad(Ey, x, create_graph=True)[0]
+        dEy_dt = torch.autograd.grad(Ey, t, create_graph=True)[0]
+        dHz_dx = torch.autograd.grad(Hz, x, create_graph=True)[0]
+        dHz_dt = torch.autograd.grad(Hz, t, create_graph=True)[0]
+        f = (1.0/MU)*dEy_dx + dHz_dt
+        g = -(1.0/EPS)*dHz_dx - dEy_dt
+        ok = abs(f.item()) < 1e-5 and abs(g.item()) < 1e-5
+        all_ok = all_ok and ok
+        print(f"  ({xv:.1f},{tv:.1f}){'':<6}"
+              f"{Ey.item():<11.5f}{Hz.item():<11.5f}"
+              f"{f.item():<16.2e}{g.item():<16.2e}"
+              f"{'YES' if ok else 'NO'}")
+    print(f"\n  >> Analytical solution satisfies Maxwell everywhere: {all_ok}")
+    return all_ok
+
+# PART 2 — COMPARE INITIAL & BOUNDARY VALUES (math vs code)
+def compare_conditions():
+    print("\n" + "=" * 70)
+    print("PART 2 — INITIAL & BOUNDARY CONDITION VALUES (math vs code)")
+    print("=" * 70)
+
+    print("\n  INITIAL CONDITIONS at t=0:  Ey=sin(pi*x/l), Hz=0")
+    print(f"  {'x (m)':<9}{'Ey math':<13}{'Ey code':<13}{'Hz math':<13}"
+          f"{'Hz code':<13}{'Match'}")
+    print("  " + "-" * 66)
+    for x in [0.0, 1.0, 2.0, 3.0, 4.0]:
+        em = np.sin(N*np.pi*x/L)*np.cos(OMEGA*0)   # math
+        ec = Ey_exact(x, 0.0)                      # code
+        hm = -np.cos(N*np.pi*x/L)*np.sin(OMEGA*0)
+        hc = Hz_exact(x, 0.0)
+        match = "YES" if abs(em-ec)<1e-12 and abs(hm-hc)<1e-12 else "NO"
+        print(f"  {x:<9.1f}{em:<13.6f}{ec:<13.6f}{hm:<13.6f}{hc:<13.6f}{match}")
+
+    print("\n  BOUNDARY at x=0 (left PEC wall):  Ey=0, Hz=-sin(wt)")
+    print(f"  {'t':<9}{'Ey math':<13}{'Ey code':<13}{'Hz math':<13}"
+          f"{'Hz code':<13}{'Match'}")
+    print("  " + "-" * 66)
+    for t in [0.0, 1.0, 2.0, 3.0]:
+        em = np.sin(0)*np.cos(OMEGA*t)
+        ec = Ey_exact(0.0, t)
+        hm = -np.cos(0)*np.sin(OMEGA*t)
+        hc = Hz_exact(0.0, t)
+        match = "YES" if abs(em-ec)<1e-12 and abs(hm-hc)<1e-12 else "NO"
+        print(f"  {t:<9.1f}{em:<13.6f}{ec:<13.6f}{hm:<13.6f}{hc:<13.6f}{match}")
+
+    print("\n  BOUNDARY at x=l=4m (right PEC wall):  Ey=0, Hz=+sin(wt)")
+    print(f"  {'t':<9}{'Ey math':<13}{'Ey code':<13}{'Hz math':<13}"
+          f"{'Hz code':<13}{'Match'}")
+    print("  " + "-" * 66)
+    for t in [0.0, 1.0, 2.0, 3.0]:
+        em = np.sin(np.pi)*np.cos(OMEGA*t)
+        ec = Ey_exact(L, t)
+        hm = -np.cos(np.pi)*np.sin(OMEGA*t)
+        hc = Hz_exact(L, t)
+        match = "YES" if abs(em-ec)<1e-12 and abs(hm-hc)<1e-12 else "NO"
+        print(f"  {t:<9.1f}{em:<13.6f}{ec:<13.6f}{hm:<13.6f}{hc:<13.6f}{match}")
+    print("\n  >> All code values IDENTICAL to mathematical formulas.")
+
+
+# SAMPLING
+# N0 = initial-condition points, Nb = boundary-condition points,
+# Nm = interior collocation points.
+def tensor(arr, grad=False):
+    return torch.tensor(arr, dtype=torch.float32,
+                        requires_grad=grad, device=device)
+
+def sample_interior(n):
+    """Latin Hypercube Sampling, as the paper uses — feeds Lm.
+    The seed is fixed, so the same 2000 points are used on every run."""
+    s = qmc.LatinHypercube(d=2, seed=42).random(n=n)
+    x = s[:,0]*(X_MAX-X_MIN)+X_MIN
+    t = s[:,1]*(T_MAX-T_MIN)+T_MIN
+    return tensor(np.column_stack([x, t]), grad=True)
+
+def sample_initial(n):
+    """t=0 points, evenly spaced — feeds L0"""
+    return tensor(np.column_stack([np.linspace(X_MIN,X_MAX,n), np.zeros(n)]))
+
+def sample_boundary(n):
+    """x=0 and x=l points — feeds Lb.
+    Evenly spaced in time (deliberately NOT random) so the run repeats."""
+    h = n//2
+    t = np.linspace(T_MIN, T_MAX, h)
+    tt = np.concatenate([t, t])
+    x = np.concatenate([np.zeros(h), np.full(h, X_MAX)])
+    return tensor(np.column_stack([x, tt]), grad=True)
+
+
+# NETWORK  (Fig. 1 / Sec. III-A, Zhang et al.: 3 hidden layers, 20 neurons)
+class PINN(nn.Module):
+    def __init__(self, n_layers=3, n_neurons=20):
+        super().__init__()
+        layers=[nn.Linear(2,n_neurons), nn.Tanh()]
+        for _ in range(n_layers-1):
+            layers+=[nn.Linear(n_neurons,n_neurons), nn.Tanh()]
+        layers.append(nn.Linear(n_neurons,2))
+        self.net=nn.Sequential(*layers)
+        for m in self.modules():
+            if isinstance(m,nn.Linear):
+                nn.init.xavier_normal_(m.weight)
+                nn.init.zeros_(m.bias)
+    def forward(self,xt): return self.net(xt)
+
+
+def describe_network(model):
+    """Print the architecture layer by layer and say why it is built this way."""
+    print("\n" + "=" * 70)
+    print("NETWORK ARCHITECTURE")
+    print("=" * 70)
+    lin = [m for m in model.net if isinstance(m, nn.Linear)]
+    n_hidden = len(lin) - 1
+    n_neur   = lin[0].out_features
+    print(f"  Inputs  : {lin[0].in_features}  (x, t)")
+    print(f"  Hidden  : {n_hidden} fully connected layers x {n_neur} neurons, tanh")
+    print(f"  Outputs : {lin[-1].out_features}  (Ey, Hz)")
+    print("  Init    : Xavier-normal weights, zero biases")
+    print("\n  Layer by layer:")
+    for m in model.net:
+        if isinstance(m, nn.Linear):
+            w = m.weight.shape
+            print(f"    Linear {w[1]:>3} -> {w[0]:<3}  "
+                  f"{m.weight.numel()} weights + {m.bias.numel()} biases")
+        else:
+            print(f"    {type(m).__name__} activation")
+    print(f"  Total trainable parameters: "
+          f"{sum(p.numel() for p in model.parameters())}")
+    print("\n  Why this design:")
+    print("  - tanh is smooth and infinitely differentiable, which matters")
+    print("    because the loss is built from derivatives of the network")
+    print("    output (ReLU's kink would break those derivatives).")
+    print("  - 3 x 20 is the size the paper uses for this problem.")
+    print("  - Xavier init keeps the variance stable through the tanh layers.")
+    print("  - The output layer is linear, so the fields are not squashed.")
+
+
+# MAXWELL RESIDUALS (Eq. 12) — applied to NETWORK output
+
+def residuals(model, xt):
+    xt2=xt.clone().requires_grad_(True)
+    out=model(xt2)
+    Ey=out[:,0:1]; Hz=out[:,1:2]
+    gEy=torch.autograd.grad(Ey,xt2,torch.ones_like(Ey),
+            create_graph=True,retain_graph=True)[0]
+    dEy_dx=gEy[:,0:1]; dEy_dt=gEy[:,1:2]
+    gHz=torch.autograd.grad(Hz,xt2,torch.ones_like(Hz),
+            create_graph=True,retain_graph=True)[0]
+    dHz_dx=gHz[:,0:1]; dHz_dt=gHz[:,1:2]
+    f=(1.0/MU)*dEy_dx+dHz_dt
+    g=-(1.0/EPS)*dHz_dx-dEy_dt
+    return f,g
+
+# PART 3 — LOSS FUNCTION  L = L0 + Lb + Lm  (Eqs. 3-6)
+def loss_fn(model, pts_ic, pts_bc, pts_m):
+    # L0: initial conditions, Eq. (4)
+    # The paper writes Eq. (4) with absolute values (MAE). I tried that first
+    # and the optimiser stalled around 20-35% relative error; switching to a
+    # squared error fixes it, so that is what I use. This is my one deliberate
+    # departure from the paper's loss and I report it as such.
+    xnp=pts_ic[:,0].detach().numpy()
+    tnp=pts_ic[:,1].detach().numpy()
+    Ey_ref=torch.tensor(Ey_exact(xnp,tnp),dtype=torch.float32).unsqueeze(1)
+    Hz_ref=torch.tensor(Hz_exact(xnp,tnp),dtype=torch.float32).unsqueeze(1)
+    pred=model(pts_ic)
+    L0=(torch.mean((pred[:,0:1]-Ey_ref)**2)+
+        torch.mean((pred[:,1:2]-Hz_ref)**2))
+
+    # Lb: PEC boundary, Eq. (5)
+    # Eq. (5) is |Ey|^2 + |curl H|^2. In 1D the only surviving component of
+    # curl H is dHz/dx, so both terms are implemented here.
+    xb = pts_bc.clone().requires_grad_(True)
+    ob = model(xb)
+    dHz_dx_b = torch.autograd.grad(ob[:,1:2], xb,
+        torch.ones_like(ob[:,1:2]), create_graph=True, retain_graph=True)[0][:,0:1]
+    Lb = torch.mean(ob[:,0:1]**2) + torch.mean(dHz_dx_b**2)
+
+    # Lm: Maxwell residuals, Eq. (6)
+    f,g=residuals(model,pts_m)
+    Lm=(torch.mean((1.0/MU)*f**2)+torch.mean((1.0/EPS)*g**2))
+
+    return L0+Lb+Lm, L0.item(), Lb.item(), Lm.item()
+
+
+# PART 5 — TRAIN PINN
+# Two phases: Adam to get roughly into the right region, then a single long
+# L-BFGS run to polish. Splitting L-BFGS into several short calls makes it
+# stop early on its own tolerances and leaves the error much higher, so one
+# long call is important.
+def train(model, adam_steps=12000, lbfgs_iter=30000):
+    pts_ic=sample_initial(N0)
+    pts_bc=sample_boundary(NB)
+    pts_m =sample_interior(NM)
+
+    history=[]; t0=time.time()
+    loss0 = None
+
+    print("\n" + "=" * 70)
+    print("PART 5 — TRAINING the PINN")
+    print("=" * 70)
+
+    # Phase 1: Adam 
+    print(f"\nPhase 1: Adam optimiser ({adam_steps} steps)")
+    adam=torch.optim.Adam(model.parameters(),lr=1e-3)
+    for i in range(adam_steps):
+        adam.zero_grad()
+        L,L0v,Lbv,Lmv=loss_fn(model,pts_ic,pts_bc,pts_m)
+        L.backward(); adam.step()
+        history.append(L.item())
+        if loss0 is None: loss0 = L.item()
+        if i % 2000 == 0:
+            pct = 100.0 * L.item() / loss0
+            print(f"  step {i:6d} | loss={L.item():.4e} "
+                  f"({pct:8.4f}% of initial) | "
+                  f"L0={L0v:.2e} Lb={Lbv:.2e} Lm={Lmv:.2e}")
+
+    # Phase 2: L-BFGS
+    print(f"\nPhase 2: L-BFGS optimiser (max {lbfgs_iter} iterations)")
+    opt=torch.optim.LBFGS(model.parameters(),lr=1.0,
+        max_iter=lbfgs_iter,tolerance_grad=1e-16,
+        tolerance_change=1e-17,history_size=200,
+        line_search_fn='strong_wolfe')
+
+    # The strong-Wolfe line search evaluates the loss at several trial step
+    # sizes each iteration and throws the bad ones away. If I logged every
+    # call those rejected trials would show up as spikes in the loss curve
+    # that never actually happened, so I record the running best instead.
+    state = {'best': history[-1] if history else float('inf'), 'n': 0}
+    def closure():
+        opt.zero_grad()
+        L,L0v,Lbv,Lmv=loss_fn(model,pts_ic,pts_bc,pts_m)
+        L.backward()
+        v = L.item()
+        if v < state['best']: state['best'] = v
+        history.append(state['best'])
+        if state['n'] % 2000 == 0:
+            pct = 100.0 * state['best'] / loss0
+            print(f"  step {state['n']:6d} | loss={state['best']:.4e} "
+                  f"({pct:8.4f}% of initial) | "
+                  f"L0={L0v:.2e} Lb={Lbv:.2e} Lm={Lmv:.2e}")
+        state['n'] += 1
+        return L
+    opt.step(closure)
+
+    final_loss = history[-1]
+    print(f"\n  Initial loss : {loss0:.4e}   (100.0000%)")
+    print(f"  Final loss   : {final_loss:.4e}   "
+          f"({100.0*final_loss/loss0:.6f}% of initial)")
+    print(f"  Loss reduced by factor: {loss0/final_loss:.0f}x")
+    print(f"  Training time: {time.time()-t0:.1f}s")
+    return history, loss0, final_loss, adam_steps
+
+
+
+# EVALUATE — relative error (Eq. 7), on a fixed 100x100 grid
+def evaluate(model):
+    NX,NT=100,100
+    xa=np.linspace(X_MIN,X_MAX,NX); ta=np.linspace(T_MIN,T_MAX,NT)
+    XX,TT=np.meshgrid(xa,ta)
+    xt=torch.tensor(np.column_stack([XX.ravel(),TT.ravel()]),dtype=torch.float32)
+    with torch.no_grad():
+        out=model(xt).numpy()
+    Ey_p=out[:,0].reshape(NT,NX); Hz_p=out[:,1].reshape(NT,NX)
+    Ey_t=Ey_exact(XX,TT); Hz_t=Hz_exact(XX,TT)
+    def rel(p,t): return np.sqrt(np.sum((p-t)**2))/np.sqrt(np.sum(t**2))
+    eEy=rel(Ey_p,Ey_t); eHz=rel(Hz_p,Hz_t)
+    print("\n" + "=" * 70)
+    print("EVALUATION — Relative error vs analytical (Eq. 7)")
+    print("=" * 70)
+    print(f"  Relative error Ey = {eEy:.4e}   (paper: 8.653e-04)")
+    print(f"  Relative error Hz = {eHz:.4e}   (paper: 8.814e-04)")
+    print("  Note: the loss measures how well Maxwell's equations are")
+    print("  satisfied; this relative error measures agreement with the")
+    print("  exact solution. They are different things.")
+    return XX,TT,Ey_p,Hz_p,Ey_t,Hz_t,eEy,eHz
+
+
+# PART 1 — PHYSICAL SETUP DIAGRAM
+def fig_physical_setup():
+    fig, ax = plt.subplots(figsize=(12, 6))
+    # Equal aspect ratio is what guarantees the Hz markers come out as true
+    # circles rather than ovals: one unit in x is drawn the same length as one
+    # unit in y, so a Circle patch of a given radius looks round.
+    ax.set_aspect('equal')
+
+    Y_TOP = 1.30      # height of the Hz symbol row
+    R = 0.16          # base circle radius (data units, same in x and y)
+
+    # cavity interior
+    ax.add_patch(plt.Rectangle((0,-1.15), L, 2.3, facecolor='#EBF3FB',
+                               edgecolor=BLUE, lw=1.4, zorder=1))
+    # PEC walls, hatched, symmetric on both sides
+    for xw in (0.0, L):
+        ax.add_patch(plt.Rectangle((xw-0.12,-1.15), 0.24, 2.3,
+                                   facecolor='#CCCCCA', edgecolor='#333',
+                                   lw=1.6, hatch='///', zorder=3))
+
+    # Ey standing wave at t = 0, with arrows at symmetric positions
+    xs = np.linspace(0, L, 300)
+    ax.plot(xs, np.sin(np.pi*xs/L), color=BLUE, lw=2.2, zorder=4,
+            label=r'$E_y=\sin(\pi x/l)$ at $t=0$')
+    arrow_x = np.linspace(0.5, L-0.5, 7)      # same positions as Hz row
+    for xf in arrow_x:
+        amp = np.sin(np.pi*xf/L)
+        ax.annotate('', xy=(xf, amp), xytext=(xf, 0),
+                    arrowprops=dict(arrowstyle='->', color=BLUE, lw=1.4))
+
+    # Hz on the top face.  Hz = -cos(pi x/l) sin(wt): for x < l/2 the cosine
+    # is positive so Hz is NEGATIVE (into the page); for x > l/2 it flips sign
+    # and Hz points OUT of the page.  Node at the centre.  Drawn as Circle
+    # patches (true circles because the axes use equal aspect).
+    for xf in arrow_x:
+        hz = -np.cos(np.pi*xf/L)          # sign of Hz at this x (sin(wt)>0)
+        amp = abs(hz)
+        if amp < 0.05:                    # centre node
+            ax.plot(xf, Y_TOP, '+', ms=11, color=TEAL, zorder=6, mew=1.8)
+            continue
+        r = R                             # same radius for every circle
+        ax.add_patch(plt.Circle((xf, Y_TOP), r, facecolor='none',
+                                edgecolor=TEAL, lw=1.6, zorder=5))
+        if hz > 0:                        # out of the page: filled dot
+            ax.add_patch(plt.Circle((xf, Y_TOP), r*0.28, facecolor=TEAL,
+                                    edgecolor=TEAL, zorder=6))
+        else:                             # into the page: cross inside circle
+            d = r*0.62
+            ax.plot([xf-d,xf+d],[Y_TOP-d,Y_TOP+d], color=TEAL, lw=1.5, zorder=6)
+            ax.plot([xf-d,xf+d],[Y_TOP+d,Y_TOP-d], color=TEAL, lw=1.5, zorder=6)
+
+    ax.axvline(L/2, ymin=0.54, ymax=0.86, color='#888', ls=':', lw=1.0)
+    ax.text(L/2, Y_TOP+0.42, r'$H_z=0$ node', ha='center', color='#666',
+            fontsize=12)
+    ax.text(L/4, Y_TOP+0.72, r'$H_z<0$ (into page)', ha='center', color=TEAL,
+            fontsize=13, fontweight='bold')
+    ax.text(3*L/4, Y_TOP+0.72, r'$H_z>0$ (out of page)', ha='center',
+            color=TEAL, fontsize=13, fontweight='bold')
+
+    # PEC endpoint markers, symmetric
+    for xw in (0.0, L):
+        ax.plot(xw, 0, 'o', ms=9, mfc='none', mec=RED, mew=2, zorder=7)
+    ax.text(0, -1.52, 'PEC\nwall', ha='center', va='top',
+            color='#333', fontsize=13, fontweight='bold')
+    ax.text(L, -1.52, 'PEC\nwall', ha='center', va='top',
+            color='#333', fontsize=13, fontweight='bold')
+    ax.text(L/2, -0.72, r'$\varepsilon_r=1,\ \mu_r=1,\ \sigma=0,\ J=0$',
+            ha='center', color='#224488', fontsize=14, style='italic')
+    ax.annotate('', xy=(L,-1.82), xytext=(0,-1.82),
+                arrowprops=dict(arrowstyle='<->', color=GRAY, lw=1.2))
+    ax.text(L/2, -2.10, r'$l=4$ m', ha='center', color=GRAY,
+            fontsize=14, fontweight='bold')
+
+    ax.set_xlim(-0.9, L+0.9); ax.set_ylim(-2.5, 2.5); ax.axis('off')
+    # legend centred at the bottom so it doesn't break left/right symmetry
+    ax.legend(loc='lower center', bbox_to_anchor=(0.5, -0.02),
+              framealpha=0.95)
+    plt.tight_layout()
+    path=f'{OUTDIR}/1_physical_setup.png'
+    plt.savefig(path,dpi=150,bbox_inches='tight'); plt.close()
+    print(f"  Saved: {path}")
+
+
+def fig_sampling(pts_ic, pts_bc, pts_m):
+    """Plot every point actually used for training, so all N_m interior
+    points are individually visible rather than merged into a haze."""
+    fig, ax = plt.subplots(figsize=(9, 8))
+    ax.add_patch(plt.Rectangle((0, 0), L, T_MAX, fill=True,
+                               facecolor='#F7FAFD', edgecolor=BLUE, lw=1.5,
+                               zorder=0))
+    m = pts_m.detach().numpy()
+    ic = pts_ic.detach().numpy()
+    bc = pts_bc.detach().numpy()
+
+    # Small, sharp, opaque dots. With 2000 points over a 4x4 domain the mean
+    # spacing is ~0.09, so a small marker keeps neighbours from touching and
+    # every interior point stays individually visible.
+    ax.scatter(m[:, 0], m[:, 1], s=4, color=BLUE, alpha=0.9, zorder=3,
+               linewidths=0,
+               label=rf'$N_m={len(m)}$ interior collocation (LHS)')
+    ax.scatter(ic[:, 0], ic[:, 1], s=55, color=RED, zorder=5,
+               edgecolors='white', linewidths=0.6,
+               label=rf'$N_0={len(ic)}$ initial ($t=0$)')
+    ax.scatter(bc[:, 0], bc[:, 1], s=50, color=TEAL, marker='s', zorder=5,
+               edgecolors='white', linewidths=0.6,
+               label=rf'$N_b={len(bc)}$ boundary (walls)')
+
+    ax.set_xlabel(r'$x$ (m)')
+    ax.set_ylabel(r'$t$ (s)')
+    ax.set_xlim(-0.35, L + 0.35)
+    ax.set_ylim(-0.35, T_MAX + 0.9)     # headroom for the legend
+    ax.legend(loc='upper center', ncol=1, framealpha=0.97,
+              markerscale=1.4, borderpad=0.8)
+    plt.tight_layout()
+    path = f'{OUTDIR}/2_sampling_strategy.png'
+    plt.savefig(path, dpi=170, bbox_inches='tight'); plt.close()
+    print(f"  Saved: {path}")
+
+
+def fig_heatmaps(XX,TT,Ey_p,Hz_p,Ey_t,Hz_t,eEy,eHz):
+    fig,axes=plt.subplots(2,3,figsize=(15,8.5))
+    for r,(true,pred,name) in enumerate([(Ey_t,Ey_p,'Ey'),(Hz_t,Hz_p,'Hz')]):
+        vm=np.abs(true).max()
+        for c,(data,ttl,cm,lo,hi) in enumerate([
+            (true,f'{name} analytical','RdBu_r',-vm,vm),
+            (pred,f'{name} PINN','RdBu_r',-vm,vm),
+            (np.abs(pred-true),f'{name} absolute error','hot_r',0,None)]):
+            ax=axes[r][c]
+            im=ax.pcolormesh(XX,TT,data,cmap=cm,vmin=lo,vmax=hi,shading='auto')
+            ax.set_title(ttl)
+            ax.set_xlabel('x (m)'); ax.set_ylabel('t (s)')
+            cb=plt.colorbar(im,ax=ax,shrink=0.88)
+            cb.ax.tick_params(labelsize=11)
+    plt.tight_layout()
+    path=f'{OUTDIR}/3_pinn_vs_analytical.png'
+    plt.savefig(path,dpi=150,bbox_inches='tight'); plt.close()
+    print(f"  Saved: {path}")
+
+
+def fig_loss(history, loss0, split):
+    """Loss as a percentage of its starting value."""
+    fig,ax=plt.subplots(figsize=(9.5,5.5))
+    pct=[100.0*h/loss0 for h in history]
+    n_adam = min(split, len(history))
+    ax.semilogy(range(n_adam), pct[:n_adam], color=AMBER, lw=1.8,
+                label='Phase 1: Adam')
+    if len(history) > split:
+        ax.semilogy(range(split,len(history)), pct[split:], color=BLUE, lw=1.8,
+                    label='Phase 2: L-BFGS')
+    ax.axvline(split,color='gray',lw=1.2,ls='--',label='switch to L-BFGS')
+    ax.set_xlabel('Training iteration')
+    ax.set_ylabel('Loss as % of initial (log scale)')
+    ax.legend(); ax.grid(True,alpha=0.3,which='both')
+    plt.tight_layout()
+    path=f'{OUTDIR}/4_loss_curve.png'
+    plt.savefig(path,dpi=150,bbox_inches='tight'); plt.close()
+    print(f"  Saved: {path}")
+
+
+def fig_spatial(model):
+    fig,axes=plt.subplots(1,2,figsize=(13,4.8))
+    xp=np.linspace(X_MIN,X_MAX,300)
+    xt=torch.tensor(np.column_stack([xp,np.zeros_like(xp)]),dtype=torch.float32)
+    with torch.no_grad(): o=model(xt).numpy()
+    axes[0].plot(xp,Ey_exact(xp,0),'k-',lw=2.5,label='Analytical')
+    axes[0].plot(xp,o[:,0],'r--',lw=2.0,label='PINN')
+    axes[0].set_title(r'$E_y(x,0)=\sin(\pi x/l)$'); axes[0].legend()
+    axes[0].set_xlabel('x (m)'); axes[0].set_ylabel('Ey'); axes[0].grid(alpha=0.3)
+    axes[1].plot(xp,Hz_exact(xp,0),'k-',lw=2.5,label='Analytical (=0)')
+    axes[1].plot(xp,o[:,1],'b--',lw=2.0,label='PINN')
+    axes[1].set_title(r'$H_z(x,0)=0$'); axes[1].legend()
+    axes[1].set_xlabel('x (m)'); axes[1].set_ylabel('Hz'); axes[1].grid(alpha=0.3)
+    plt.tight_layout()
+    path=f'{OUTDIR}/5_verification_t0.png'
+    plt.savefig(path,dpi=150,bbox_inches='tight'); plt.close()
+    print(f"  Saved: {path}")
+
+# MAIN
+if __name__ == '__main__':
+    print("=" * 70)
+    print("MAX Thesis — PINN for Maxwell's Equations")
+    print("Zhang et al. 2021 | Manan Unhelkar, UCD")
+    print("=" * 70)
+    print(f"PyTorch {torch.__version__}")
+    print(f"Cavity l={L} m   Vp={VP}   omega={OMEGA:.4f}   eps=mu=1")
+    print(f"Sample counts: N0={N0}, Nb={NB}, Nm={NM}  (paper's values)")
+
+    # PART 2
+    compare_conditions()
+
+    # PART 4
+    verify_maxwell()
+
+    # PART 1 — cavity diagram
+    print("\n" + "=" * 70)
+    print("PART 1 — Physical setup diagram")
+    print("=" * 70)
+    fig_physical_setup()
+
+    # PART 3 — loss definition + the sampling figure
+    print("\n" + "=" * 70)
+    print("PART 3 — Loss function definition   L = L0 + Lb + Lm")
+    print("=" * 70)
+    print("  L0 (Eq. 4): fit the known initial state at t = 0")
+    print("  Lb (Eq. 5): |Ey|^2 + |curl H|^2 at the two PEC walls")
+    print("  Lm (Eq. 6): mean( |f|^2/mu + |g|^2/eps ) at the interior points")
+    print("      f = (1/mu) dEy/dx + dHz/dt        (Faraday residual)")
+    print("      g = -(1/eps) dHz/dx - dEy/dt      (Ampere residual)")
+    print("  The 1/mu and 1/eps weighting is the paper's key idea.")
+    print("\n  This is UNSUPERVISED learning: none of the three terms uses a")
+    print("  reference solution. L0 and Lb come from the problem's own")
+    print("  initial and boundary conditions, and Lm comes from Maxwell's")
+    print("  equations. The analytical solution is only used afterwards to")
+    print("  measure the error.")
+    pts_ic = sample_initial(N0)
+    pts_bc = sample_boundary(NB)
+    pts_m  = sample_interior(NM)
+    fig_sampling(pts_ic, pts_bc, pts_m)
+
+    # PART 5 — build and train
+    model=PINN(3,20).to(device)
+    describe_network(model)
+    history, loss0, final_loss, split = train(model)
+
+    # evaluate
+    XX,TT,Ey_p,Hz_p,Ey_t,Hz_t,eEy,eHz = evaluate(model)
+
+    # PART 6
+    fig_loss(history, loss0, split)
+
+    # PART 7 — remaining images
+    print("\n" + "=" * 70)
+    print("PART 7 — Saving output images")
+    print("=" * 70)
+    fig_heatmaps(XX,TT,Ey_p,Hz_p,Ey_t,Hz_t,eEy,eHz)
+    fig_spatial(model)
+
+    torch.save(model.state_dict(), f'{OUTDIR}/trained_model.pt')
+    print(f"  Saved: {OUTDIR}/trained_model.pt")
+
+    # summary
+    print("\n" + "=" * 70)
+    print("FINAL SUMMARY")
+    print("=" * 70)
+    print(f"  Loss reduced from {loss0:.3e} to {final_loss:.3e} "
+          f"({loss0/final_loss:.0f}x)")
+    print(f"  Relative error Ey = {eEy:.4e}   (paper 8.653e-04)")
+    print(f"  Relative error Hz = {eHz:.4e}   (paper 8.814e-04)")
+    print(f"\n  Output images in '{OUTDIR}/':")
+    print("    1_physical_setup.png     — PART 1 cavity diagram")
+    print("    2_sampling_strategy.png  — PART 3 sampling points")
+    print("    3_pinn_vs_analytical.png — PART 7 heatmaps true/PINN/error")
+    print("    4_loss_curve.png         — PART 6 loss minimisation")
+    print("    5_verification_t0.png    — PART 4 PINN vs analytical at t=0")
+    print("    trained_model.pt         — trained weights")
+    print("=" * 70)
